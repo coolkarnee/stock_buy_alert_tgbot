@@ -160,9 +160,12 @@ class CommodityMonitor:
             f"from {settings.MARKET_OPEN} to {settings.MARKET_CLOSE}; "
             f"poll interval={settings.POLL_SECONDS}s."
         )
-        while True:
-            try:
-                self.run_once()
-            except Exception as exc:
-                print(f"[MCX][POLL][ERROR] {type(exc).__name__}: {exc}")
-            time_module.sleep(settings.POLL_SECONDS)
+        try:
+            while True:
+                try:
+                    self.run_once()
+                except Exception as exc:
+                    print(f"[MCX][POLL][ERROR] {type(exc).__name__}: {exc}")
+                time_module.sleep(settings.POLL_SECONDS)
+        except KeyboardInterrupt:
+            print("[MCX] Stop requested; closing the session gracefully.")

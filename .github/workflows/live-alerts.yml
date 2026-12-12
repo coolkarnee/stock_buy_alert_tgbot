@@ -17,7 +17,8 @@ jobs:
     timeout-minutes: 360
     steps:
       - name: Set scanner shutdown deadline
-        run: echo "SCANNER_STOP_AT=$(( $(date +%s) + 358 * 60 ))" >> "$GITHUB_ENV"
+        # Leave time for SIGINT cleanup before the job's hard timeout.
+        run: echo "SCANNER_STOP_AT=$(( $(date +%s) + 354 * 60 ))" >> "$GITHUB_ENV"
       - name: Checkout
         uses: actions/checkout@v4
       - name: Setup Python
@@ -30,6 +31,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          mkdir -p artifacts
           RUN_ID=$(gh run list --workflow live-performance.yml --branch "${GITHUB_REF_NAME}" --status completed --limit 1 --json databaseId -q '.[0].databaseId')
           if [ -n "$RUN_ID" ]; then
             gh run download "$RUN_ID" --name live-alert-performance --dir prior_performance || true
@@ -43,7 +45,6 @@ jobs:
             echo "Scanner shutdown deadline already reached."
             exit 1
           fi
-          mkdir -p artifacts
           timeout --signal=INT --kill-after=30s "${REMAINING_SECONDS}s" \
             python -u -m jobs.live_monitor > artifacts/stock_alerts.log 2>&1 &
           STOCK_PID=$!

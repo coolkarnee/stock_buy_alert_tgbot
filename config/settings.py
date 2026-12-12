@@ -3,6 +3,8 @@ import os
 UPSTOX_ACCESS_TOKEN=os.getenv("UPSTOX_ACCESS_TOKEN","")
 TELEGRAM_BOT_TOKEN=os.getenv("TELEGRAM_BOT_TOKEN","")
 TELEGRAM_CHAT_ID=os.getenv("TELEGRAM_CHAT_ID","")
+# Optional account size used only to display pullback-alert quantity sizing.
+PORTFOLIO_EQUITY=float(os.getenv("PORTFOLIO_EQUITY","0") or 0)
 
 MIN_PRICE=20.0
 MIN_TURNOVER_CR=20.0

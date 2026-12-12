@@ -2,6 +2,14 @@ The live scanner's entry alerts arrive only after the market opens. When the liv
 
 At most one Momentum BUY and one Episodic Pivot BUY message is sent for the same stock during one monitoring run. No order is placed automatically. Telegram delivery requires the configured Telegram credentials; otherwise the message is available in the workflow log.
 
+### Pullback entry alerts
+
+Pullback alerts run as a separate equity signal path on the same universe as the Momentum scanner. The daily gate requires completed daily candles with `EMA9 > EMA21 > EMA50` and the existing minimum turnover filter. For daily-qualified stocks, the scanner loads hourly EMA9/EMA21 support and an anchored VWAP from the latest confirmed hourly swing high. A touch or consolidation around any one of these support levels is eligible.
+
+The live trigger uses the existing WebSocket price stream to build completed 5-minute and 15-minute candles locally. After a support touch, a candle must close above the preceding candle high. The alert is rejected when the stop at the lower of the day low and trigger-candle low is more than 2% from entry. The message includes the 0.3% equity-risk amount, quantity when `PORTFOLIO_EQUITY` is configured, the stop, and the daily EMA9 trailing level. It is an alert only; the monitor does not place orders or maintain broker positions.
+
+Set the optional `PORTFOLIO_EQUITY` environment variable to calculate quantity. If it is absent, the alert still contains the entry, stop, risk percentage, and trailing rule, but displays that equity configuration is required for quantity sizing. The existing workflow secrets and existing Momentum, EP, Qullamagie, and EP-radar criteria are unchanged.
+
 ## Setup
 
 Use Python 3.12 to match every GitHub Actions workflow. Python 3.9+ is required by the code itself (`zoneinfo` and `ThreadPoolExecutor.cancel_futures`), but Python 3.12 is the tested/automation runtime. Install dependencies in a virtual environment:
@@ -434,11 +442,11 @@ The live scanner thresholds are Python constants in `config/settings.py`, not en
 
 ## Automation
 
-There are five GitHub Actions workflows. The live alert, live performance, and swing performance workflows form the alert-to-report lifecycle for both equity and commodity alerts; the remaining workflows are manual `workflow_dispatch` jobs:
+There are five GitHub Actions workflows. The live alert, live performance, and swing performance workflows form the alert-to-report lifecycle for equity alerts; commodity modules remain available separately for later testing. The remaining workflows are manual `workflow_dispatch` jobs:
 
 | Workflow | Schedule | Action |
 | --- | --- | --- |
-| `.github/workflows/live-alerts.yml` | Manual only | Runs `jobs.live_monitor` and `jobs.commodity_monitor` in parallel. It uploads stock/commodity alert logs and structured CSVs, then commits market breadth and signal history. The job has the GitHub six-hour limit. |
+| `.github/workflows/live-alerts.yml` | Manual only | Runs `jobs.live_monitor` for stock alerts. It uploads the stock alert log and structured CSVs, then commits market breadth and signal history. The commodity monitor is currently disabled to preserve the shared Upstox API budget. The job has the GitHub six-hour limit. |
 | `.github/workflows/live-performance.yml` | After successful live alerts and manual | Downloads the exact triggering live-alert artifact, runs equity and commodity performance evaluators, and uploads combined CSV/Excel output plus separate stock and commodity files for 30 days. Commodity SL hits are recorded from later 30-minute candle extremes. |
 | `.github/workflows/swing-performance.yml` | After successful live performance and manual | Downloads the alert input, runs `jobs.swing_performance`, recalculates all persistent swing rows until exit or report date, commits `artifacts/swing_performance.csv`, uploads the formatted Excel workbook for 90 days, and sends it to Telegram. |
 | `.github/workflows/test-ipo-universe.yml` | Manual only | Checks out the selected branch, installs dependencies, and prints IPO symbols with listing dates inside the configured rolling `IPO_LOOKBACK_MONTHS` window. |
@@ -476,6 +484,7 @@ Before enabling this reference branch in the main branch:
 | `scanner/live_engine.py` | Completed-bar state and per-tick signal evaluation |
 | `scanner/signal_history.py` | Persistent live signal events and per-stock today/rolling-seven-day counts |
 | `scanner/live_data.py` | Live market-cap lookup, Smallcap 250 instrument lookup, and intraday candle requests |
+| `scanner/pullback_engine.py` | Daily Stage 2 filter, hourly support/anchored VWAP context, and local 5m/15m pullback triggers |
 | `jobs/swing_performance.py` | Persistent alert performance calculation until exit |
 | `artifacts/` | Scanner outputs and reports plus versioned swing-performance, signal-event, and market-breadth history |
 | `tests/` | Offline unit tests and manual Upstox/Telegram smoke checks |
@@ -611,11 +620,13 @@ Job entry points:
   `asset_class`, and one Excel workbook with separate stock, commodity,
   raw-alert, and combined sheets.
 
-GitHub Actions starts [jobs/commodity_monitor.py](jobs/commodity_monitor.py)
-beside the equity monitor in [live-alerts.yml](.github/workflows/live-alerts.yml).
-The performance workflow then runs the equity and commodity evaluators before
-building the combined artifact. No commodity module places orders or changes
-the equity scanner's universe, indicators, alerts, or performance rules.
+The live-alert workflow currently starts only the equity monitor;
+[jobs/commodity_monitor.py](jobs/commodity_monitor.py) remains available for
+manual testing but is disabled in [live-alerts.yml](.github/workflows/live-alerts.yml)
+to preserve the shared Upstox API budget. The performance workflow can still
+read older commodity artifacts, but a new stock-only live run produces no
+commodity alert rows. No commodity module places orders or changes the equity
+scanner's universe, indicators, alerts, or performance rules.
 
 ### Commodity Telegram alerts
 

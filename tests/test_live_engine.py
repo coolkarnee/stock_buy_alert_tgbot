@@ -87,8 +87,9 @@ class MomentumTests(unittest.TestCase):
         self.history = pd.DataFrame({
             "timestamp": pd.date_range("2025-01-01", periods=270, tz=live_engine.IST),
             "open": 101.0, "high": 104.0, "low": 70.0,
-            # 2.5M shares at ~Rs 100 keeps 50-day turnover above MIN_TURNOVER_CR (20 Cr).
-            "close": 100.0, "volume": 2500000.0,
+            # 2M shares at ~Rs 100 keeps 50-day turnover above MIN_TURNOVER_CR (20 Cr)
+            # and lets the 4M test quote satisfy the existing 2x volume gate.
+            "close": 100.0, "volume": 2000000.0,
         })
         self.state = live_engine.build_state("TEST", self.history, None)
         self.state["prev_low"] = 109.0

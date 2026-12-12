@@ -17,6 +17,9 @@ from scanner.alerts import send
 from scanner.breadth import send_breadth_alerts
 from scanner.live_engine import build_state, evaluate, update_intraday, update_ep_radar_spot, _completed, EP_ORB_WINDOWS
 from scanner.live_data import intraday_minutes
+from scanner.pullback_engine import apply_hourly_context, evaluate as evaluate_pullback
+from scanner.pullback_engine import build_daily_state as build_pullback_daily_state
+from scanner.pullback_engine import hourly_candles
 from scanner.indicators import ema
 from scanner.market_context import classify_nifty500, market_context as format_market_context
 from scanner.sector import get_sector, UNAVAILABLE_SECTOR
@@ -530,6 +533,31 @@ def fmt_ep_orb_alert(state, window, breakout):
     )
 
 
+def fmt_pullback_alert(result):
+    quantity = result["quantity"] if result["quantity"] else "set PORTFOLIO_EQUITY"
+    risk_amount = f"Rs {result['risk_amount']:.2f}" if result["risk_amount"] else "configure equity"
+    adx_value = result.get("adx14")
+    adx_text = f"{adx_value:.1f}" if adx_value is not None else "N/A"
+    market_details = result.get("market_context") or format_market_context(
+        result.get("nifty_trend", "NA"),
+        result.get("stocks_above_200ma"),
+        result.get("breadth_date"),
+    )[1]
+    market_details = alert_market_context(market_details)
+    return (
+        f"PULLBACK ENTRY ALERT - {result['symbol']} | {result['timeframe']}m\n"
+        f"Sector: {result.get('sector', UNAVAILABLE_SECTOR)}\n"
+        f"Entry Rs {result['price']:.2f} | Trigger high Rs {result['trigger_high']:.2f}\n"
+        f"Support: {', '.join(result['support_names'])}\n"
+        f"Stop Rs {result['stop']:.2f} ({result['stop_distance_pct']:.2f}%)\n"
+        f"Risk {result['risk_pct']:.2f}% ({risk_amount}) | Quantity {quantity}\n"
+        f"Daily EMA9 trail: Rs {result['daily_ema9']:.2f}\n"
+        f"ADX14 {adx_text}\n"
+        f"Confirmed candle: {result['candle_time']}\n"
+        f"{market_details}"
+    )
+
+
 def run():
     signal_history = SignalHistory(SIGNAL_HISTORY_FILE)
     alert_log = Path("artifacts/live_alerts.csv")
@@ -583,6 +611,7 @@ def run():
 
     states = {}
     qullamagie_histories = {}
+    pullback_states = {}
     for _, row in universe.iterrows():
         symbol = row.trading_symbol
         _, df, error = data.get(row.instrument_key, (symbol, pd.DataFrame(), "missing"))
@@ -593,10 +622,32 @@ def run():
             state = build_state(symbol, df, nifty_df)
             if state:
                 states[row.instrument_key] = state
+                pullback_state = build_pullback_daily_state(symbol, df)
+                if (pullback_state and pullback_state["daily_stage2"]
+                        and pullback_state["daily_turnover_cr"] > settings.MIN_TURNOVER_CR):
+                    pullback_states[row.instrument_key] = pullback_state
         except Exception as exc:
             print(f"[{symbol}] state build failed: {exc}")
 
+    # Hourly context is fetched once for the daily-qualified subset. Live
+    # 5m/15m candles are built from WebSocket ticks, so this adds no per-stock
+    # REST polling loop during the session.
+    pullback_pool = ThreadPoolExecutor(max_workers=settings.UPSTOX_MAX_WORKERS)
+    try:
+        hourly_futures = {
+            pullback_pool.submit(hourly_candles, key): key
+            for key in pullback_states
+        }
+        for future, key in hourly_futures.items():
+            try:
+                apply_hourly_context(pullback_states[key], future.result())
+            except Exception as exc:
+                print(f"[{pullback_states[key]['symbol']}] hourly pullback context unavailable: {exc}")
+    finally:
+        pullback_pool.shutdown(wait=True)
+
     print(f"Live-ready symbols: {len(states)}")
+    print(f"Pullback Stage 2 candidates: {len(pullback_states)}")
     if not states:
         raise RuntimeError("No symbols have completed historical data for live monitoring.")
 
@@ -614,6 +665,7 @@ def run():
     sent_qullamagie = set()
     sent_ep = set()
     sent_ep_orb = set()
+    sent_pullback = set()
     latest_quotes = {}
     preopen_iep = {}
     preopen_ep_candidates = set()
@@ -849,6 +901,8 @@ def run():
                 open_summary_sent = True
             evaluated = []
             ep_evaluated = []
+            pullback_evaluated = []
+            refresh_candidates = []
             for instrument_key, quote in quotes.items():
                 if instrument_key not in opened_quotes:
                     continue
@@ -896,6 +950,13 @@ def run():
                 result = evaluate(state, quote)
                 if result:
                     evaluated.append((instrument_key, alert_key, result))
+                if instrument_key in pullback_states:
+                    pullback_result = evaluate_pullback(pullback_states[instrument_key], quote)
+                    if pullback_result:
+                        pullback_result["sector"] = get_sector(pullback_result["symbol"])
+                        pullback_result["adx14"] = state.get("adx14")
+                        pullback_result["market_context"] = state.get("market_context", "")
+                        pullback_evaluated.append((instrument_key, pullback_result))
 
                 gap_reference = state["prev_close"] * (1 + settings.EP_MIN_GAP_PCT / 100)
                 day_open = float((quote.get("ohlc") or {}).get("open") or 0)
@@ -924,8 +985,19 @@ def run():
                 )
                 if ((needs_ep_data or needs_orb_data or needs_ep_orb_data) and instrument_key not in pending
                         and time.monotonic() >= next_refresh.get(instrument_key, 0)):
-                    pending[instrument_key] = pool.submit(fetch_signal_data, instrument_key)
+                    # The shared Upstox limiter serializes these requests. Keep
+                    # all candidates eligible, but service the ones most likely
+                    # to produce an entry first when the queue is busy.
+                    priority = (
+                        0 if needs_ep_data else
+                        1 if needs_ep_orb_data else
+                        2
+                    )
+                    refresh_candidates.append((priority, instrument_key))
                     next_refresh[instrument_key] = time.monotonic() + 60
+
+            for _, instrument_key in sorted(refresh_candidates):
+                pending[instrument_key] = pool.submit(fetch_signal_data, instrument_key)
 
             # Keep the delivery order explicit: market context/breadth has
             # already been sent above, then EP, then Momentum BUY. This does
@@ -948,6 +1020,22 @@ def run():
                         ])
                     frequency = signal_history.record(result["symbol"], "EP", alert_time)
                     send(fmt_alert("EP", result) + frequency, chart_symbol=result["symbol"])
+
+            for instrument_key, result in pullback_evaluated:
+                alert_key = (datetime.now(IST).date(), result["symbol"], result["timeframe"])
+                if alert_key in sent_pullback:
+                    continue
+                alert_time = datetime.now(IST)
+                with alert_log.open("a", newline="", encoding="utf-8") as f:
+                    csv.writer(f).writerow([
+                        alert_time.date().isoformat(), alert_time.isoformat(),
+                        f"PULLBACK_{result['timeframe']}M", result["symbol"],
+                        f"{result['price']:.2f}", f"{result['stop']:.2f}",
+                        result.get("market_context", ""), result.get("sector", UNAVAILABLE_SECTOR),
+                    ])
+                frequency = signal_history.record(result["symbol"], f"PULLBACK_{result['timeframe']}M", alert_time)
+                send(fmt_pullback_alert(result) + frequency, chart_symbol=result["symbol"])
+                sent_pullback.add(alert_key)
 
             for instrument_key, alert_key, result in evaluated:
                 if result.get("qullamagie_buy") and alert_key not in sent_qullamagie:

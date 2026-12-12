@@ -15,6 +15,12 @@ PULLBACK_TIMEFRAMES = (5, 15)
 SUPPORT_TOLERANCE_PCT = 0.35
 MAX_STOP_DISTANCE_PCT = 2.0
 PULLBACK_RISK_PCT = 0.3
+PULLBACK_MOMENTUM_RULES = (
+    ("1M", 21, 19.0),
+    ("3M", 63, 29.0),
+    ("6M", 126, 49.0),
+    ("1Y", 252, 99.0),
+)
 
 
 def _completed(frame):
@@ -32,15 +38,29 @@ def build_daily_state(symbol, frame):
         return None
     ema9 = float(ema(history["close"], 9).iloc[-1])
     ema21 = float(ema(history["close"], 21).iloc[-1])
-    ema50 = float(ema(history["close"], 50).iloc[-1])
     turnover_cr = float((history["close"].iloc[-20:] * history["volume"].iloc[-20:] / 1e7).mean())
+    previous_close = history["close"].shift(1)
+    true_ranges = pd.concat([
+        history["high"] - history["low"],
+        (history["high"] - previous_close).abs(),
+        (history["low"] - previous_close).abs(),
+    ], axis=1).max(axis=1)
+    momentum_gains = {
+        label: ((float(history["close"].iloc[-1]) / float(history["close"].iloc[-period])) - 1) * 100
+        if len(history) >= period else None
+        for label, period, _ in PULLBACK_MOMENTUM_RULES
+    }
     return {
         "symbol": symbol,
+        "history_days": len(history),
         "daily_ema9": ema9,
         "daily_ema21": ema21,
-        "daily_ema50": ema50,
+        "daily_close": float(history["close"].iloc[-1]),
         "daily_turnover_cr": turnover_cr,
-        "daily_stage2": ema9 > ema21 > ema50,
+        "daily_stage2": ema9 > ema21,
+        "momentum_gains": momentum_gains,
+        "year_high": float(history["high"].iloc[-252:].max()),
+        "prior_tr13": float(true_ranges.iloc[-13:].sum()),
         "support_levels": {"daily EMA9": ema9, "daily EMA21": ema21},
         "hourly_support_levels": {},
         "anchored_vwap": None,
@@ -140,6 +160,38 @@ def _resample(state, timeframe):
     ).agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}).dropna().reset_index()
 
 
+def _passes_daily_quality(state, price, day_high, day_low):
+    """Apply the pullback's price, momentum, strength, high, and ATR gates."""
+    if price <= settings.MIN_PRICE:
+        return False
+
+    momentum_condition = any(
+        state["momentum_gains"].get(label) is not None
+        and state["momentum_gains"][label] > threshold
+        for label, _, threshold in PULLBACK_MOMENTUM_RULES
+    )
+    if not momentum_condition:
+        return False
+
+    # Match breakout strength and proximity-to-52-week-high semantics.
+    strength_ready = state["history_days"] >= settings.MOMENTUM_STRENGTH_START_SESSIONS
+    from_high = (state["year_high"] - price) / state["year_high"] * 100
+    max_from_high = (
+        settings.MAX_FROM_52W_HIGH
+        if strength_ready else settings.EARLY_HISTORY_MAX_FROM_52W_HIGH
+    )
+    if from_high > max_from_high:
+        return False
+
+    today_tr = max(
+        day_high - day_low,
+        abs(day_high - state["daily_close"]),
+        abs(day_low - state["daily_close"]),
+    )
+    atr_pct = (state["prior_tr13"] + today_tr) / 14 / price * 100
+    return atr_pct > settings.MIN_ATR_PCT
+
+
 def evaluate(state, quote, now=None):
     """Return a confirmed pullback trigger, if one has appeared."""
     now = now or datetime.now(IST)
@@ -149,8 +201,11 @@ def evaluate(state, quote, now=None):
         return None
     _bucket_quote(state, quote, now)
     day_low = float((quote.get("ohlc") or {}).get("low") or 0)
+    day_high = float((quote.get("ohlc") or {}).get("high") or 0)
     price = float(quote.get("last_price") or 0)
-    if day_low <= 0 or price <= 0:
+    if day_low <= 0 or day_high <= 0 or price <= 0:
+        return None
+    if not _passes_daily_quality(state, price, day_high, day_low):
         return None
     levels = _support_levels(state)
     for timeframe in PULLBACK_TIMEFRAMES:

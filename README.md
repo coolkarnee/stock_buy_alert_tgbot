@@ -1,10 +1,84 @@
 The live scanner's entry alerts arrive only after the market opens. When the live workflow is manually started around 09:00 IST, it sends the Qullamagie strong-stock universe briefing immediately after the opening market summary and breadth update (normally after the 09:35 IST context check). Individual Qullamagie BUY alerts are sent only when their live entry criteria pass. If Telegram credentials are absent, messages are printed to the workflow log.
 
-At most one Momentum BUY and one Episodic Pivot BUY message is sent for the same stock during one monitoring run. No order is placed automatically. Telegram delivery requires the configured Telegram credentials; otherwise the message is available in the workflow log.
+Within one monitoring run, EP and Momentum BUY are limited to one alert per stock per IST date; Pullback is limited independently to one 5-minute and one 15-minute alert per stock per date; and EP Radar ORB is limited to one alert per opening-range window per stock per date. No order is placed automatically. Telegram delivery requires the configured Telegram credentials; otherwise the message is available in the workflow log.
 
 ### Pullback entry alerts
 
-Pullback alerts run as a separate equity signal path on the same universe as the Momentum scanner. The daily gate requires completed daily candles with `EMA9 > EMA21 > EMA50` and the existing minimum turnover filter. For daily-qualified stocks, the scanner loads hourly EMA9/EMA21 support and an anchored VWAP from the latest confirmed hourly swing high. A touch or consolidation around any one of these support levels is eligible.
+Pullback alerts run as a separate equity signal path on the same universe as the Momentum scanner. The daily gate requires at least 50 completed trading sessions, `EMA9 > EMA21`, the existing minimum turnover filter, and a stock price strictly above `MIN_PRICE` (₹20 by default). The older `EMA21 > EMA50` requirement is intentionally not used. The stock must also show momentum in at least one of these completed-session return windows: 1M/21 sessions >19%, 3M/63 sessions >29%, 6M/126 sessions >49%, or 1Y/252 sessions >99%.
+
+Pullback candidates also use the Momentum scanner's strength, proximity, and volatility gates: the price must be within 15% of the latest 52-week high before 63 completed sessions, within 20% thereafter, and ATR14 must be strictly above `MIN_ATR_PCT` (3.49% by default). The ATR calculation uses the 13 prior true ranges plus the current developing day's range, matching the Momentum BUY logic. These are trading-session windows, not calendar months.
+
+### Live workflow sequence and alert catalogue
+
+The equity live-alert workflow is manually dispatched and the monitor runs in IST. The sequence below describes the messages produced by `jobs.live_monitor`. Messages are sent through Telegram when credentials are configured; otherwise the same text is printed to the workflow log. No alert places an order.
+
+1. **Scanner started:** after the Upstox WebSocket connects (the monitor waits until approximately 09:00 IST), the workflow sends one `NSE LIVE SCANNER STARTED` message. It reports the number of subscribed live-ready symbols.
+2. **Pre-open EP gap candidates:** at 09:15 IST, the workflow prints symbols whose pre-open indicative equilibrium price (IEP) is at least `EP_MIN_GAP_PCT` (default 4%) above the previous close. This is a log message only, not an EP alert.
+3. **Opening market summary:** approximately 20 minutes after 09:15, normally around 09:35 IST, the workflow sends the index market summary.
+4. **Market breadth, in this order:** the delayed opening step sends three TradingView breadth messages: advancing/declining stocks, new highs/lows, then stocks above the 20/50/200-day moving averages. Charts are attached when rendering succeeds.
+5. **Qullamagie universe briefing:** after breadth, one watchlist report is sent. It ranks the top 10% of the 1M, 3M, and 6M movers, with a maximum of 20 stocks in the combined report. A watchlist leader is not necessarily a live entry.
+6. **Live entry alerts:** the monitor evaluates quotes continuously. Within each evaluation cycle, delivery order is **EP**, **Pullback**, **Qullamagie Buy Alert**, **Momentum BUY (breakout)**, then **EP Radar ORB BUY**. Each path has independent suppression, so different alert types can arrive for the same stock on the same day.
+7. **Closing summary and stop:** after the 15:20 IST evaluation cutoff, the workflow disconnects, sends the closing market summary with alert counts, saves the closing regime snapshot, and sends `NSE LIVE SCANNER STOPPED`. If it stops before the opening summary, no closing summary is sent.
+
+#### EPISODIC PIVOT BUY (EP)
+
+The pre-open candidate log is not an EP alert. An EP alert is sent only when all of these pass:
+
+- The actual regular-session open is at least `EP_MIN_GAP_PCT` above the previous close (default **4%**); the IEP only nominates the candidate.
+- After 21 completed sessions, live price is above developing EMA21. Earlier history is EMA warm-up.
+- Live price is strictly above `MIN_PRICE` (default **₹20**).
+- ATR is strictly above `EP_MIN_ATR_PCT` (default **3%**) after 14 ATR inputs; before warm-up this condition passes.
+- Live turnover is strictly above `MIN_TURNOVER_CR` (default **₹20 Cr**) using the developing 50-session turnover calculation.
+
+The EP message shows price, opening gap, previous-day-low reference, ATR, turnover, performance windows, sector, and market context. EP does not require Momentum volume surge, swing strength, 52-week proximity, ORB, or the Momentum 8% stop gate.
+
+#### Pullback entry alert
+
+Pullback first requires at least 50 completed daily sessions, `EMA9 > EMA21` (no EMA21-to-EMA50 requirement), and average turnover above `MIN_TURNOVER_CR` from the latest 20 completed sessions. At live evaluation it also requires:
+
+- price strictly above `MIN_PRICE` (default **₹20**);
+- at least one completed-session gain strictly above: 21 sessions >19%, 63 sessions >29%, 126 sessions >49%, or 252 sessions >99%;
+- proximity to the 52-week high matching Momentum: within 15% before 63 completed sessions and within 20% thereafter;
+- ATR14 strictly above `MIN_ATR_PCT` (default **3.49%**), using the 13 prior true ranges plus today's developing range;
+- a support retest and confirmation. Hourly EMA9, hourly EMA21, and anchored VWAP are added when available. A completed 5-minute or 15-minute candle must touch a support level within the 0.35% tolerance band, and a later completed candle must close above the preceding candle high; and
+- the lower of today's low and the trigger-candle low must be below entry and no more than 2% away.
+
+The alert shows entry, trigger high, support name, stop, 0.3% risk amount, optional quantity from `PORTFOLIO_EQUITY`, daily EMA9, and market context. Five-minute and 15-minute alerts are suppressed independently, so one stock can receive one of each timeframe per day.
+
+#### Qullamagie Buy Alert
+
+This is separate from the Qullamagie universe briefing. A live Qullamagie entry requires price above ₹20, average turnover at least `QULLAMAGGIE_MIN_TURNOVER_CR` (default ₹10 Cr), ADR14 strictly above 3.5%, price above the previous close, a confirmed 3m/5m/15m/30m/60m ORB, and entry-day-low risk greater than 0% and no wider than ADR.
+
+Its setup must be either:
+
+- **High Tight Flag:** a 20% or greater 1M/3M impulse, 10-session range no wider than 15%, higher lows, price above EMA10 and EMA21, and both EMAs rising; or
+- **Episodic Pivot:** opening gap at least `EP_MIN_GAP_PCT` and current volume at least twice the prior 20-session average.
+
+The message labels the setup and includes ORB windows, gap, stop risk, ADR, ATR, ADX, performance, sector, and market context.
+
+#### Momentum BUY (breakout)
+
+There is no separate generic `BREAKOUT` Telegram alert. The breakout check is one required condition inside `MOMENTUM BUY`; every check below must pass:
+
+- valid positive live price, volume, and daily OHLC;
+- price above developing EMA21 after 21 completed sessions, with earlier history as warm-up;
+- volume confirmation from RVOL >1.30x, pocket pivot, first-30-minute surge, price up at least 4% from open, or daily volume above 9 million;
+- price above the previous close;
+- price above the previous-session reference by `BREAKOUT_BUFFER_PCT` (0.50%). Normally the reference is the lower of previous high and close. If the previous candle closed more than `DARK_RED_CANDLE_DROP_PCT` (4%) below its open, only previous high is used;
+- after 63 completed sessions, at least one configured strength move passes: 1W/5 sessions >10%, 1M/21 >19%, 3M/63 >29%, 6M/126 >49%, 1Y/252 >99%, 18M/378 >149%, or 24M/504 >199%. Earlier history is warm-up;
+- proximity to the 52-week high: within 15% before 63 sessions and within 20% thereafter;
+- ATR14 strictly above `MIN_ATR_PCT` (3.49%) after ATR warm-up;
+- price strictly above ₹20 and live turnover strictly above ₹20 Cr;
+- at least one opening-range breakout; and
+- previous-day-low stop distance greater than 0% and no more than 8%.
+
+With the default `OPENING_RANGE_BREAKOUT_MODE="close"`, a completed candle must close above the range high. With `"spot"`, the live price crossing the range high is enough. The message includes price, stop, max position, gap/move, ATR, turnover, 52-week context, matched strength periods, volume confirmations, ORB windows, and market context.
+
+#### EP Radar ORB BUY
+
+EP Radar ORB is a separate gap-and-opening-range alert; it does not require the full EP, Pullback, or Momentum BUY rules. It requires an actual opening candle at least 4% above the previous close, a complete 3m/5m/15m/30m/60m opening range, and either a later completed close above that range high (`close` mode) or a live price crossing it (`spot` mode). Its quality gate requires price above ₹20, live turnover above ₹20 Cr, and price above developing EMA21 after 21 sessions; EMA is warm-up earlier. Missing opening minutes prevent that window from qualifying. Each window sends at most one `EP_ORB_<window>M` alert per stock per IST date, so one stock can generate multiple EP Radar ORB alerts.
+
+The EP Radar message includes close/spot mode, breakout price, opening-range high, opening gap, ADX14, previous-day-low reference, and market context. A stock can independently generate EP, Pullback, Qullamagie, Momentum BUY, and one or more EP Radar ORB alerts; the raw alert CSV retains every event even though same-day performance selects the earliest alert as the first trade entry.
 
 The live trigger uses the existing WebSocket price stream to build completed 5-minute and 15-minute candles locally. After a support touch, a candle must close above the preceding candle high. The alert is rejected when the stop at the lower of the day low and trigger-candle low is more than 2% from entry. The message includes the 0.3% equity-risk amount, quantity when `PORTFOLIO_EQUITY` is configured, the stop, and the daily EMA9 trailing level. It is an alert only; the monitor does not place orders or maintain broker positions.
 
@@ -42,7 +116,7 @@ Run from the repo root. Uses the venv interpreter directly, so activation is not
 | --- | --- |
 | Create venv (one-time) | `& "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe" -m venv .venv` |
 | Install / update deps | `.\.venv\Scripts\python.exe -m pip install -r requirements.txt` |
-| Run offline tests (no network) | `.\.venv\Scripts\python.exe -m unittest tests.test_rate_limits tests.test_signal_history tests.test_ep_radar tests.test_live_engine tests.test_sector tests.test_alerts tests.test_universe -v` |
+| Run offline tests (no network) | `.\.venv\Scripts\python.exe -m unittest tests.test_rate_limits tests.test_signal_history tests.test_ep_radar tests.test_live_engine tests.test_pullback tests.test_sector tests.test_alerts tests.test_universe -v` |
 | Preview breadth alerts (live TradingView, prints text; no Telegram without tokens) | `.\.venv\Scripts\python.exe -c "from datetime import date; from scanner.breadth import send_breadth_alerts; send_breadth_alerts(date.today())"` |
 | Check Upstox index symbols (needs token) | `$env:UPSTOX_ACCESS_TOKEN="..."; .\.venv\Scripts\python.exe -m tests.test_upstox_indices` |
 | Telegram connectivity (needs bot token + chat ID) | `.\.venv\Scripts\python.exe -m tests.test_telegram` |
@@ -87,11 +161,12 @@ When the live-monitor workflow is manually started around 09:00 IST, it sends
 this report after the opening market summary and breadth alerts, normally after
 the 09:35 IST context check. It reuses the live monitor's two-year daily
 candle download across the existing NSE universe and selects stocks in the top
-2% for at least one of the 1-month, 3-month, or 6-month return rankings. The
+10% for at least one of the 1-month, 3-month, or 6-month return rankings. The
 report lists those leaders when they pass the following India-focused
 price, liquidity, and volatility filters:
 
-- Price above ₹20, average turnover of at least ₹10 crore, and
+- Price above ₹20, average turnover of at least ₹10 crore calculated over the
+  latest 20 completed sessions, and
   14-session ADR above 3.5%.
 - For fewer than 10 completed sessions, the EMA trend filter is warm-up and
   passes. From 10 through 20 sessions, price must be above EMA10. From 21
@@ -100,7 +175,12 @@ price, liquidity, and volatility filters:
   252 completed sessions. For newly listed stocks, the highest high and
   drawdown are calculated from all available completed sessions.
 - Each ranking period contributes at most 20 names. Since the 1M, 3M, and 6M
-  lists can overlap, the combined report can contain up to 60 stocks.
+  lists can overlap, the combined report is capped at 20 stocks overall.
+- The current report evaluates every completed history supplied by the live
+  monitor before ranking. The display cap is 20; there is not currently a
+  separate raw-analysis cap of 60 stocks. Adding such a cap would require a
+  defined pre-ranking selection rule so that the universe is not changed by
+  arbitrary input order.
 - **High Tight Flag:** at least a 20% gain over 1 or 3 months, a 10-session
   range no wider than 15%, rising lows, price above EMA10 and EMA21, and both
   averages rising.
@@ -109,8 +189,8 @@ price, liquidity, and volatility filters:
 
 The post-breadth report is a watchlist based on completed candles; it is sent
 once after the opening summary and breadth update, normally around 09:35 IST.
-It lists each top-2% leader separately for 1M, 3M, and 6M (including which
-period made it a leader), along with its performance and sector. A top-2%
+It lists each top-10% leader separately for 1M, 3M, and 6M (including which
+period made it a leader), along with its performance and sector. A top-10%
 leader is listed even when it has not completed either the High Tight Flag or
 Episodic Pivot setup; it is labeled `LEADER` in that case. An individual
 **Qullamagie Buy Alert** is sent only after its
@@ -127,7 +207,7 @@ additional buy filter.
 The entry-day low is printed as the initial SL price. The scanner does not
 place orders or automate scale-outs/trailing exits.
 Each stock includes 1W, 1M, 3M, 6M, and 12M performance; periods without enough
-history display `N/A`. Turnover uses up to 50 available trading sessions, so
+history display `N/A`. Turnover uses up to 20 available trading sessions, so
 newer or intermittently traded stocks use the sessions they actually have. The
 report includes the number of sessions used, ATR14 for volatility, and ADX14
 for trend strength (ADX does not show direction). These values are
@@ -476,6 +556,7 @@ Before enabling this reference branch in the main branch:
 | `jobs/commodity_performance.py` | Commodity 30-minute return and SL-hit evaluation |
 | `jobs/performance_bundle.py` | Combined stock/commodity CSV and Excel artifact builder |
 | `tests/test_live_engine.py` | Offline Momentum, EP, market-context, and live dispatch tests |
+| `tests/test_pullback.py` | Offline pullback EMA, momentum, price, proximity, ATR, and trigger tests |
 | `scanner/breadth.py` | TradingView breadth scraping, three chart+text alerts, MA history/trend |
 | `scanner/universe.py` | Nifty constituent and NSE IPO universe construction |
 | `scanner/upstox.py` | Instrument lookup, historical requests, rate limiting, and data conversion |

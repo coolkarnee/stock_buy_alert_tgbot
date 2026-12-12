@@ -1,11 +1,12 @@
 import unittest
 from datetime import timedelta
+from unittest.mock import patch
 
 import pandas as pd
 
 from jobs.live_monitor import fmt_qullamagie_alert
 from scanner.indicators import adx
-from scanner.qullamagie_daily import build_report
+from scanner.qullamagie_daily import analyze_history, build_report
 from scanner.live_engine import IST
 
 
@@ -40,9 +41,20 @@ class QullamagieAlertTests(unittest.TestCase):
     def test_universe_report_shows_periods_atr_adx_and_actual_turnover_sessions(self):
         report = build_report({"TEST": self.frame}, top_fraction=1.0)
         self.assertIn("TEST · EP", report)
-        for label in ("Sector: NA", "Top-2% in: 1M, 3M, 6M", "1W", "1M", "3M", "6M", "12M", "ATR14", "ADX14"):
+        for label in ("Sector: NA", "Top-10% in: 1M, 3M, 6M", "1W", "1M", "3M", "6M", "12M", "ATR14", "ADX14"):
             self.assertIn(label, report)
-        self.assertIn("50 sessions", report)
+        self.assertIn("20 sessions", report)
+
+    def test_turnover_uses_latest_20_sessions(self):
+        frame = self.frame.copy()
+        frame["volume"] = 100_000.0
+        frame.loc[frame.index[-20:], "volume"] = 1_000_000.0
+
+        result = analyze_history("TEST", frame)
+
+        self.assertEqual(result["turnover_days"], 20)
+        self.assertGreaterEqual(result["turnover_cr"], 10.0)
+        self.assertTrue(result["eligible"])
 
     def test_top_momentum_leader_is_shown_without_completed_setup(self):
         frame = self.frame.copy()
@@ -52,8 +64,53 @@ class QullamagieAlertTests(unittest.TestCase):
         frame["volume"] = 2_000_000.0
         report = build_report({"TEST": frame}, top_fraction=1.0)
         self.assertIn("TEST · LEADER", report)
-        self.assertIn("Top-2% in: 1M, 3M, 6M", report)
+        self.assertIn("Top-10% in: 1M, 3M, 6M", report)
         self.assertIn("No High Tight Flag or EP setup yet", report)
+
+    @staticmethod
+    def _ranked_row(symbol, index):
+        return {
+            "symbol": symbol,
+            "price": 100.0,
+            "moves": {
+                "1W": 1.0,
+                "1M": 100.0 - index,
+                "3M": 100.0 - ((index - 3) % 30),
+                "6M": 100.0 - ((index - 6) % 30),
+                "12M": 1.0,
+            },
+            "adr": 4.0,
+            "atr14_pct": 4.0,
+            "adx14": 20.0,
+            "turnover_cr": 10.0,
+            "turnover_days": 20,
+            "eligible": True,
+            "flag": False,
+            "ep": False,
+            "ema10": 100.0,
+            "ema21": 99.0,
+            "high_52w": 100.0,
+            "drawdown_from_52w_high": 0.0,
+            "gap": 0.0,
+            "volume_multiple": 1.0,
+        }
+
+    def test_default_ranking_selects_top_10_percent_per_period(self):
+        histories = {f"S{index}": object() for index in range(30)}
+        rows = [self._ranked_row(symbol, index) for index, symbol in enumerate(histories)]
+        with patch("scanner.qullamagie_daily.analyze_history", side_effect=rows):
+            report = build_report(histories)
+
+        self.assertEqual(report.count(" · "), 9)
+        self.assertIn("Top 10% leaders by 1M/3M/6M", report)
+
+    def test_default_report_caps_combined_leaders_at_20_stocks(self):
+        histories = {f"S{index}": object() for index in range(250)}
+        rows = [self._ranked_row(symbol, index) for index, symbol in enumerate(histories)]
+        with patch("scanner.qullamagie_daily.analyze_history", side_effect=rows):
+            report = build_report(histories)
+
+        self.assertEqual(report.count(" · "), 20)
 
     def test_watchlist_includes_sector_from_lookup(self):
         report = build_report(

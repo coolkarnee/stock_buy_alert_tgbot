@@ -41,7 +41,7 @@ def analyze_history(symbol, frame):
     atr14_pct = float(true_range.iloc[-14:].mean() / price * 100)
     adx_value = adx(data.high, data.low, data.close, 14).iloc[-1]
     adx14 = float(adx_value) if pd.notna(adx_value) else None
-    turnover_days = min(50, len(data))
+    turnover_days = min(20, len(data))
     turnover_cr = float(data.close.iloc[-turnover_days:].mean() *
                          data.volume.iloc[-turnover_days:].mean() / 1e7)
     close = data.close
@@ -90,7 +90,7 @@ def analyze_history(symbol, frame):
     }
 
 
-def build_report(histories, top_fraction=0.02, max_symbols=60, sector_lookup=None):
+def build_report(histories, top_fraction=0.10, max_symbols=20, sector_lookup=None):
     rows = [candidate for symbol, frame in histories.items()
             if (candidate := analyze_history(symbol, frame)) is not None]
     if not rows:
@@ -116,9 +116,9 @@ def build_report(histories, top_fraction=0.02, max_symbols=60, sector_lookup=Non
         value for value in row["moves"].values() if value is not None
     ), reverse=True)
     selected = selected[:max_symbols]
-    lines = ["Qullamagie Style Strong Stocks Universe", "Top 2% leaders by 1M/3M/6M; completed daily candles", ""]
+    lines = ["Qullamagie Style Strong Stocks Universe", "Top 10% leaders by 1M/3M/6M; completed daily candles", ""]
     if not selected:
-        lines.append("No top-2% leader passed the price, liquidity, and ADR filters.")
+        lines.append("No top-10% leader passed the price, liquidity, and ADR filters.")
     for row in selected:
         setup = "HIGH TIGHT FLAG" if row["flag"] else "EP" if row["ep"] else "LEADER"
         if row["flag"] and row["ep"]:
@@ -136,7 +136,7 @@ def build_report(histories, top_fraction=0.02, max_symbols=60, sector_lookup=Non
         sector = sector_lookup(row["symbol"]) if sector_lookup else "NA"
         lines.append(
             f"{row['symbol']} · {setup}\n"
-            f"Sector: {sector} | Top-2% in: {periods}\n"
+            f"Sector: {sector} | Top-10% in: {periods}\n"
             f"₹{row['price']:.2f} | {perf}\n"
             f"ATR14 {row['atr14_pct']:.1f}% | ADX14 {adx_text} | ADR {row['adr']:.1f}%\n"
             f"EMA10 ₹{row['ema10']:.2f} | EMA21 ₹{row['ema21']:.2f} | "
